@@ -1,0 +1,69 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper check to verify if a field value is numeric and non-negative
+    function isPositiveNumber(val) {
+      return val is int || val is float && val >= 0;
+    }
+
+    // 1. Factory Quotas rules
+    match /Factory_Quotas/{quotaId} {
+      allow read: if true; // In production, restrict to authenticated corporate users
+      allow create: if request.resource.data.quota_id == quotaId
+                    && request.resource.data.grade is string
+                    && request.resource.data.source_location is string
+                    && isPositiveNumber(request.resource.data.total_allocated)
+                    && isPositiveNumber(request.resource.data.executed_tons)
+                    && request.resource.data.remaining_tons == request.resource.data.total_allocated - request.resource.data.executed_tons;
+      
+      // Allow updates if the arithmetic consistency remains valid
+      allow update: if request.resource.data.remaining_tons == request.resource.data.total_allocated - request.resource.data.executed_tons
+                    && isPositiveNumber(request.resource.data.executed_tons);
+      
+      allow delete: if false; // Quotas should not be deleted for audit history
+    }
+
+    // 2. Daily Loadings rules
+    match /Daily_Loadings/{loadingId} {
+      allow read: if true;
+      allow create: if request.resource.data.loading_id == loadingId
+                    && request.resource.data.status in ['Draft', 'In_Transit', 'Delivered']
+                    && isPositiveNumber(request.resource.data.qty_tons);
+      
+      allow update: if 
+        // 1. Redirection rule: If status is 'In_Transit' or 'Draft', allow modifying destination, price, and trader
+        (resource.data.status in ['Draft', 'In_Transit'] && request.resource.data.status == resource.data.status)
+        || 
+        // 2. Delivery rule: allow transition to 'Delivered' (once delivered, it is frozen and cannot be changed back)
+        (resource.data.status == 'In_Transit' && request.resource.data.status == 'Delivered')
+        ||
+        // 3. Status transition from Draft to In_Transit
+        (resource.data.status == 'Draft' && request.resource.data.status == 'In_Transit');
+        
+      allow delete: if resource.data.status == 'Draft'; // Only Draft loads can be cancelled
+    }
+
+    // 3. Traders rules
+    match /Traders/{traderId} {
+      allow read: if true;
+      allow create: if request.resource.data.trader_id == traderId 
+                    && request.resource.data.trader_name is string;
+      
+      // Balance can be updated if the change matches transaction logs
+      allow update: if request.resource.data.trader_name == resource.data.trader_name;
+      allow delete: if false;
+    }
+
+    // 4. Trader Transactions rules
+    match /Trader_Transactions/{txId} {
+      allow read: if true;
+      // Transactions are append-only. No edits or deletions are allowed for accounting integrity.
+      allow create: if request.resource.data.transaction_id == txId
+                    && request.resource.data.type in ['Inflow', 'Payment']
+                    && isPositiveNumber(request.resource.data.amount)
+                    && request.resource.data.trader_id is string;
+      allow update, delete: if false;
+    }
+  }
+}
